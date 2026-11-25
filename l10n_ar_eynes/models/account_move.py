@@ -1,4 +1,5 @@
 import base64
+import datetime
 import json
 import logging
 import urllib.parse
@@ -23,6 +24,8 @@ from odoo.tools.sql import (
     drop_index,
     index_exists,
 )
+
+from ..wsfetools.wsfe_helper import WSFEParser
 
 _logger = logging.getLogger(__name__)
 
@@ -248,6 +251,29 @@ class AccountMove(models.Model):
         required=False,
         copy=False,
         help='Fecha de vencimiento del CAE',
+    )
+    # Marca de "envio pendiente" a ARCA: se graba (y commitea) antes de pedir
+    # el CAE; si la respuesta no llega, la proxima validacion recupera el
+    # comprobante de ARCA en vez de pedir uno nuevo. Port de 17.0 T14880.
+    afip_send_pending = fields.Boolean(
+        string='AFIP Send Pending',
+        copy=False,
+        readonly=True,
+    )
+    afip_pending_pos_ar = fields.Integer(
+        string='Pending AFIP POS',
+        copy=False,
+        readonly=True,
+    )
+    afip_pending_voucher_type = fields.Integer(
+        string='Pending AFIP Voucher Type',
+        copy=False,
+        readonly=True,
+    )
+    afip_pending_voucher_number = fields.Integer(
+        string='Pending AFIP Voucher Number',
+        copy=False,
+        readonly=True,
     )
     denomination = fields.Selection(
         selection=[
@@ -2466,6 +2492,197 @@ class AccountMove(models.Model):
                 ('result', 'in', ('A', 'P')),
             ]
         )
+
+    # --- Envio pendiente a ARCA (port de 17.0 T14880 + T15889) -----------
+
+    def _mark_afip_send_pending(self, voucher_data):
+        self.ensure_one()
+        self.write(
+            {
+                'afip_send_pending': True,
+                'afip_pending_pos_ar': voucher_data['pos_ar'],
+                'afip_pending_voucher_type': voucher_data['voucher_type'],
+                'afip_pending_voucher_number': voucher_data['voucher_number'],
+            }
+        )
+        self.message_post(
+            body=_(
+                "Se envio a AFIP la informacion. POS: %(pos_ar)s, "
+                "Tipo de comprobante: %(voucher_type)s, "
+                "Numero de comprobante: %(voucher_number)s.",
+                pos_ar=voucher_data['pos_ar'],
+                voucher_type=voucher_data['voucher_type'],
+                voucher_number=voucher_data['voucher_number'],
+            )
+        )
+
+    def _clear_afip_send_pending(self):
+        self.ensure_one()
+        self.write(
+            {
+                'afip_send_pending': False,
+                'afip_pending_pos_ar': False,
+                'afip_pending_voucher_type': False,
+                'afip_pending_voucher_number': False,
+            }
+        )
+
+    def _discard_afip_send_pending(self):
+        """Drop a pending send mark without resynchronizing against ARCA.
+
+        Used when the company disabled the automatic recovery: the reserved
+        voucher number may already belong to another invoice, so it is
+        discarded and a brand new CAE is requested instead.
+        """
+        self.ensure_one()
+        self.message_post(
+            body=_(
+                "Se descarto la marca de envio pendiente a AFIP sin "
+                "resincronizar, porque la recuperacion automatica esta "
+                "deshabilitada en la compania. POS: %(pos_ar)s, "
+                "Tipo de comprobante: %(voucher_type)s, "
+                "Numero de comprobante: %(voucher_number)s. "
+                "Se solicitara un CAE nuevo.",
+                pos_ar=self.afip_pending_pos_ar,
+                voucher_type=self.afip_pending_voucher_type,
+                voucher_number=self.afip_pending_voucher_number,
+            )
+        )
+        self._clear_afip_send_pending()
+
+    def _get_pending_afip_invoice_name(self):
+        self.ensure_one()
+        voucher_type_code = int(
+            self.afip_pending_voucher_type or self.voucher_type_id.afip_code
+        )
+        # Mismo prefijo (FCE/NCE/NDE) que usa la aprobacion normal.
+        prefix = WSFEParser().handle_FCE_prefix(self.env, voucher_type_code)
+        return "%s%s-%s" % (
+            prefix,
+            str(self.afip_pending_pos_ar).zfill(5),
+            str(self.afip_pending_voucher_number).zfill(8),
+        )
+
+    def _parse_afip_result_date(self, value):
+        if not value:
+            return False
+        for date_format in ('%Y%m%d', '%d/%m/%Y'):
+            try:
+                return datetime.datetime.strptime(
+                    str(value), date_format
+                ).date()
+            except ValueError:
+                continue
+        return False
+
+    def _recover_pending_afip_send(self, request_id=False):
+        """Resynchronize an invoice whose previous CAE request got no answer.
+
+        Asks ARCA for the voucher reserved by the pending mark; when it
+        exists and matches this invoice (total and document number), its CAE
+        and number are written here instead of requesting a new CAE.
+        """
+        self.ensure_one()
+        if not self.afip_send_pending:
+            return False
+
+        if not all(
+            [
+                self.afip_pending_pos_ar,
+                self.afip_pending_voucher_type,
+                self.afip_pending_voucher_number,
+            ]
+        ):
+            raise UserError(
+                _(
+                    "The invoice has an incomplete AFIP pending mark. "
+                    "Please clear it manually before retrying."
+                )
+            )
+
+        voucher_info = self._get_ws_conf().get_voucher_info(
+            self.afip_pending_pos_ar,
+            self.afip_pending_voucher_type,
+            self.afip_pending_voucher_number,
+        )
+
+        amount_total = float(voucher_info.get('ImpTotal') or 0.0)
+        if not self.currency_id.is_zero(amount_total - self.amount_total):
+            raise UserError(
+                _(
+                    "AFIP returned voucher %(pos)s-%(number)s but the total "
+                    "does not match invoice %(invoice)s.",
+                    pos=str(self.afip_pending_pos_ar).zfill(5),
+                    number=str(self.afip_pending_voucher_number).zfill(8),
+                    invoice=self.display_name,
+                )
+            )
+
+        doc_num = str(voucher_info.get('DocNro') or '').strip()
+        partner_vat = str(self.partner_id.vat or '').strip()
+        if (
+            partner_vat
+            and doc_num
+            and doc_num != '0'
+            and doc_num != partner_vat
+        ):
+            raise UserError(
+                _(
+                    "AFIP returned voucher %(pos)s-%(number)s but the document "
+                    "number does not match invoice %(invoice)s.",
+                    pos=str(self.afip_pending_pos_ar).zfill(5),
+                    number=str(self.afip_pending_voucher_number).zfill(8),
+                    invoice=self.display_name,
+                )
+            )
+
+        pos_ar = self.afip_pending_pos_ar
+        voucher_type = self.afip_pending_voucher_type
+        voucher_number = self.afip_pending_voucher_number
+        invoice_date = self._parse_afip_result_date(voucher_info.get('CbteFch'))
+        cae_due_date = self._parse_afip_result_date(voucher_info.get('FchVto'))
+        cae = str(voucher_info.get('CodAutorizacion') or '')
+        invoice_name = self._get_pending_afip_invoice_name()
+
+        inv_vals = {
+            'cae': cae,
+            'cae_due_date': cae_due_date,
+            'internal_number': invoice_name,
+            'name': invoice_name,
+            'invoice_date': invoice_date or self.invoice_date,
+        }
+        # Igual que en la aprobacion normal (wsfe.send_invoice_to_afip): un
+        # tipo de cambio cargado a mano no se recalcula al cambiar la fecha.
+        is_manual_rate = self.invoice_currency_rate != self.expected_currency_rate
+        protect_rate = (
+            self.env.protecting([self._fields['invoice_currency_rate']], self)
+            if is_manual_rate
+            else nullcontext()
+        )
+        with protect_rate:
+            self.write(inv_vals)
+        self._clear_afip_send_pending()
+
+        if request_id:
+            self.env['ws.request.detail'].create(
+                {
+                    'invoice_id': self.id,
+                    'request_id': request_id,
+                    'pos_ar': pos_ar,
+                    'voucher_type': voucher_type,
+                    'voucher_number': voucher_number,
+                    'voucher_date': invoice_date or self.invoice_date,
+                    'amount_total': amount_total or self.amount_total,
+                    'result': 'A',
+                    'observations': _(
+                        "Recovered automatically from AFIP using the pending "
+                        "send mark."
+                    ),
+                    'cae': cae,
+                    'cae_due_date': cae_due_date,
+                }
+            )
+        return True
 
     def _validate_electronic_invoices(self, soft=False):
         if self:

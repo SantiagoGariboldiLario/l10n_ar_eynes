@@ -125,6 +125,16 @@ class AccountJournal(models.Model):
         default=False,
     )
     fcred_is_fce_emitter = fields.Boolean(string='FCE Emitter?', default=False)
+    # Port de 17.0 T15458 (0b17999 + 12c51a2).
+    wsfe_skip_last_number_check = fields.Boolean(
+        string='Skip ARCA last number check',
+        default=False,
+        help="If enabled, invoices on this journal will NOT be blocked "
+        "when the last voucher number authorized by ARCA doesn't match "
+        "the last one recorded in Odoo for this journal/voucher type. "
+        "Use only to unblock a journal after manually reconciling a "
+        "known numbering gap; keep disabled otherwise.",
+    )
     suspense_account_id = fields.Many2one(
         comodel_name='account.account',
         check_company=True,

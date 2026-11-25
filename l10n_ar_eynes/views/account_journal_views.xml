@@ -37,6 +37,10 @@
             <xpath expr="//field[@name='type']" position="after">
                 <field name="fiscal_type" invisible="type != 'sale'" />
                 <field name="fcred_is_fce_emitter" invisible="type != 'sale'" />
+                <field
+                    name="wsfe_skip_last_number_check"
+                    invisible="type != 'sale' or fiscal_type != 'electronic'"
+                />
                 <field name="due_date" readonly="id" />
             </xpath>
 

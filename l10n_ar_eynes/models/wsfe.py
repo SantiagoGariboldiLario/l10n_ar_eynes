@@ -4,6 +4,7 @@
 ##############################################################################
 
 import logging
+import re
 from contextlib import nullcontext
 
 from pyafipws.wsfev1 import WSFEv1
@@ -324,7 +325,33 @@ class WsfeConfig(models.Model):
 
         return cotizacion, error_msg + events_msg + obs_msg
 
-    def _get_next_number(self, ws, tipo_cbte, pto_vta):
+    def _get_local_last_number(self, invoice):
+        """Last voucher number Odoo has for the same journal/voucher type
+        combination, based on invoices already validated (posted, with CAE).
+
+        Returns None when there is no previous validated invoice to compare
+        against (e.g. the very first invoice of this POS/voucher type), or
+        when the number can't be reliably parsed, so the caller can skip the
+        consistency check instead of raising a false positive.
+        Port de 17.0 T15458 (0b17999 + 12c51a2).
+        """
+        domain = [
+            ('journal_id', '=', invoice.journal_id.id),
+            ('voucher_type_id', '=', invoice.voucher_type_id.id),
+            ('state', '=', 'posted'),
+            ('cae', '!=', False),
+            ('internal_number', '!=', False),
+            ('id', '!=', invoice.id),
+        ]
+        last_move = self.env['account.move'].search(
+            domain, order='internal_number desc', limit=1
+        )
+        if not last_move:
+            return None
+        match = re.search(r'(\d+)$', last_move.internal_number)
+        return int(match.group(1)) if match else None
+
+    def _get_next_number(self, ws, tipo_cbte, pto_vta, invoice=None):
         _logger.info(
             "Checking last voucher informed to AFIP - Type: %s, POS: %s"
             % (tipo_cbte, pto_vta)
@@ -332,7 +359,43 @@ class WsfeConfig(models.Model):
         last_voucher_number = ws.CompUltimoAutorizado(tipo_cbte, pto_vta)
         helper = WSFEParser()
         helper.parse_errors_raise(ws, _("get the last voucher informed"))
-        return int(last_voucher_number) + 1
+        last_voucher_number = int(last_voucher_number)
+
+        should_check = (
+            invoice is not None
+            and not invoice.journal_id.wsfe_skip_last_number_check
+        )
+        if should_check:
+            local_last_number = self._get_local_last_number(invoice)
+            if (
+                local_last_number is not None
+                and local_last_number != last_voucher_number
+            ):
+                raise UserError(
+                    _(
+                        "No se puede validar la factura: el último "
+                        "comprobante autorizado en ARCA para el punto de "
+                        "venta %(pos)s (tipo %(tipo)s) es el número "
+                        "%(arca_number)s, pero en Odoo el último "
+                        "comprobante validado para ese mismo punto de "
+                        "venta y tipo es el número %(local_number)s.\n\n"
+                        "Esto suele indicar que hay un comprobante "
+                        "autorizado en ARCA que no quedó registrado en "
+                        "Odoo (por ejemplo, por un timeout en una "
+                        "validación anterior). Verificá manualmente en "
+                        "ARCA el comprobante %(pos)s-%(arca_number_padded)s "
+                        "antes de continuar, para no generar un "
+                        "comprobante duplicado ni un salto en la "
+                        "numeración.",
+                        pos=pto_vta,
+                        tipo=tipo_cbte,
+                        arca_number=last_voucher_number,
+                        local_number=local_last_number,
+                        arca_number_padded=str(last_voucher_number).zfill(8),
+                    )
+                )
+
+        return last_voucher_number + 1
 
     def get_voucher_info(self, pos, voucher_type, number):
         _logger.info(
@@ -390,7 +453,9 @@ class WsfeConfig(models.Model):
         associated_period_data = helper.parse_associated_period(invoice)
         opcionals_data = helper.parse_optionals(invoice)
 
-        number = self._get_next_number(ws, data['CbteTipo'], punto_vta)
+        number = self._get_next_number(
+            ws, data['CbteTipo'], punto_vta, invoice
+        )
 
         _logger.info("Creating pyafipws invoice")
         ws.CrearFactura(
@@ -469,10 +534,56 @@ class WsfeConfig(models.Model):
             'currency_rate': data['MonCotiz'],
         }
 
+    # --- Envio con marca pendiente (port de 17.0 T14880 + T15889) -------
+
+    def _recover_pending_invoice_send(self, invoice, request_id):
+        """Si un envio anterior quedo sin respuesta, intenta recuperar de ARCA
+        el comprobante reservado en vez de pedir un CAE nuevo."""
+        if not invoice.afip_send_pending:
+            return False
+        if not invoice.company_id.afip_auto_recover_pending_send:
+            _logger.info(
+                "Automatic AFIP recovery is disabled for company %s. "
+                "Discarding pending send mark of invoice %s "
+                "(POS %s, voucher type %s, number %s) and requesting a new "
+                "CAE.",
+                invoice.company_id.id,
+                invoice.id,
+                invoice.afip_pending_pos_ar,
+                invoice.afip_pending_voucher_type,
+                invoice.afip_pending_voucher_number,
+            )
+            invoice._discard_afip_send_pending()
+            return False
+        try:
+            if invoice._recover_pending_afip_send(request_id=request_id):
+                _logger.info(
+                    "Invoice %s recovered from AFIP using pending send mark.",
+                    invoice.id,
+                )
+                return True
+        except Exception as error:
+            self.env['ws.request.detail'].create(
+                {
+                    'invoice_id': invoice.id,
+                    'request_id': request_id,
+                    'pos_ar': invoice.afip_pending_pos_ar,
+                    'voucher_type': invoice.afip_pending_voucher_type,
+                    'voucher_number': invoice.afip_pending_voucher_number,
+                    'result': 'E',
+                    'errors': str(error),
+                }
+            )
+            self.env.cr.commit()  # pylint: disable=invalid-commit
+            raise
+        return False
+
     def send_invoice_to_afip(self, invoice, request_id):
         self.ensure_one()
         if not self.cuit:
             raise UserError(_("Please configure the company VAT!"))
+        if self._recover_pending_invoice_send(invoice, request_id):
+            return True
 
         ws = None
         inv_vals = {}
@@ -484,6 +595,11 @@ class WsfeConfig(models.Model):
             ws = self.ws_auth()
 
             req_vals.update(self._set_invoice_in_ws(ws, invoice))
+            # Se graba y commitea la marca ANTES de pedir el CAE: si ARCA
+            # autoriza pero la respuesta no llega, la proxima validacion
+            # recupera este comprobante en vez de pedir otro numero.
+            invoice._mark_afip_send_pending(req_vals)
+            self.env.cr.commit()  # pylint: disable=invalid-commit
 
             _logger.info("Trying to push Inovice data to AFIP...")
             ws.CAESolicitar()
@@ -510,7 +626,7 @@ class WsfeConfig(models.Model):
             req_vals.update(
                 {
                     'xml_request': xml_request,
-                    'result': ws.Resultado,
+                    'result': ws.Resultado if ws else False,
                     'request_id': request_id,
                 }
             )
@@ -536,7 +652,7 @@ class WsfeConfig(models.Model):
         cae_due_date, error_msg = helper.get_cae_due_date(ws, error_msg)
         invoice_date, error_msg = helper.get_invoice_date(ws, error_msg)
 
-        if not ws.Resultado or ws.Resultado == "R":
+        if not ws or not ws.Resultado or ws.Resultado == "R":
             _logger.warning("AFIP Validation Error. Invoice not approved.")
         else:
             _logger.info("Mission accomplished!")
@@ -568,6 +684,10 @@ class WsfeConfig(models.Model):
                 "Approved\n UPDATED invoice id: %s fields: %s"
                 % (invoice.id, inv_vals)
             )
+        # ARCA respondio (aprobado o rechazado): el numero reservado ya no
+        # queda en el aire, se limpia la marca de envio pendiente.
+        if ws and ws.Resultado:
+            invoice._clear_afip_send_pending()
         _logger.info("Transaction with AFIP finished.")
 
         req_vals.update(
@@ -575,7 +695,7 @@ class WsfeConfig(models.Model):
                 'errors': error_msg,
                 'events': events_msg,
                 'observations': obs_msg,
-                'cae': ws.CAE or "",
+                'cae': (ws.CAE or "") if ws else "",
                 'cae_due_date': cae_due_date,
             }
         )
@@ -583,7 +703,7 @@ class WsfeConfig(models.Model):
         _logger.info("Request details saved.")
         self.env.cr.commit()  # pylint: disable=invalid-commit
 
-        if error_msg or ws.Resultado != "A":
+        if error_msg or not ws or ws.Resultado != "A":
             raise UserError(error_msg)
 
         return True

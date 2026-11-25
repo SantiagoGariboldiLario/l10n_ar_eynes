@@ -161,8 +161,13 @@ class WSFEParser(WSParser):
         return subtotals
 
     def parse_vat_lines(self, invoice, afip_taxes):
+        # Los impuestos exentos no van en el array de alicuotas de IVA: su
+        # base se informa en ImpOpEx (invoice.amount_exempt) y no tienen
+        # codigo de alicuota en la tabla de IVA del webservice, por lo que
+        # tampoco deben validarse contra ella. Port de 17.0 T16485 (a07b367).
         invoice_taxes = invoice.invoice_line_ids.tax_ids.filtered(
             lambda tax: tax.tax_group_id.group_type == 'vat'
+            and not tax.is_exempt
         )
         self._check_vat_taxes_configured(
             afip_taxes.mapped('tax_id'), invoice_taxes

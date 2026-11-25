@@ -13,6 +13,15 @@ class ResCompany(
 ):  # pylint: disable=consider-merging-classes-inherited
     _inherit = "res.company"
 
+    # Port de 17.0 T15889 (f1690c9).
+    afip_auto_recover_pending_send = fields.Boolean(
+        string="Auto recover pending AFIP sends",
+        default=True,
+        help=(
+            "When enabled, an invoice left marked as pending after a failed "
+            "send is resynchronized against ARCA on the next validation"
+        ),
+    )
     apartment = fields.Char(
         string="Apartment",
         related="partner_id.apartment",
