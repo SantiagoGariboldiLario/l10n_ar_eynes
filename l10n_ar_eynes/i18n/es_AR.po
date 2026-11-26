@@ -12465,3 +12465,29 @@ msgstr ""
 "\n"
 "Usar la misma cuenta en más de un concepto de Ganancias puede generar "
 "retenciones duplicadas. Puede guardar de todos modos."
+
+#. module: l10n_ar_eynes
+#. odoo-python
+#: code:addons/l10n_ar_eynes/wizard/account_check_change_state.py:0
+msgid "Invalid state"
+msgstr "Estado inválido"
+
+#. module: l10n_ar_eynes
+#. odoo-python
+#: code:addons/l10n_ar_eynes/wizard/account_check_change_state.py:0
+msgid ""
+"An issued check waiting for debit cannot be cancelled. Reverse its payment "
+"order or mark it as expired."
+msgstr ""
+"Un cheque propio en espera de débito no puede anularse. Revierta su orden de "
+"pago o márquelo como vencido."
+
+#. module: l10n_ar_eynes
+#. odoo-python
+#: code:addons/l10n_ar_eynes/wizard/account_check_change_state.py:0
+msgid ""
+"The selected state is not available for this check. Please choose a valid "
+"state."
+msgstr ""
+"El estado seleccionado no está disponible para este cheque. Por favor, "
+"seleccione un estado válido."

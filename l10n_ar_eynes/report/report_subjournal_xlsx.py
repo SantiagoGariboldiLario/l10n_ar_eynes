@@ -292,9 +292,14 @@ class SubjournalXlsx(models.AbstractModel):
                     if current_invoice_accum > 0
                     else (-1 * line['invoice_total'])
                 )
-                lines[key]['total'] = invoice_total
+                # Con "Agrupar" varias facturas comparten la misma key, por
+                # lo que el total debe acumularse igual que las columnas de
+                # impuestos / bases. Si se pisara, la fila agrupada quedaria
+                # con el total de la ultima factura contra los impuestos de
+                # todas y "No Gravado" saldria negativo (port de 17.0 T16368).
+                lines[key]['total'] += invoice_total
                 lines[key]['no_taxed'] = round(
-                    invoice_total - sum(lines[key]['taxes']), 2
+                    lines[key]['total'] - sum(lines[key]['taxes']), 2
                 )
 
         return lines, c_taxes, retention_perception_summary

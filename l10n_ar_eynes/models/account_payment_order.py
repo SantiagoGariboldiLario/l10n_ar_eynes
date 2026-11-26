@@ -1356,7 +1356,9 @@ class AccountPaymentOrder(models.Model):
             'posted_before': True,
         }
         if not self.posted_before:
-            vals['number'] = self.get_next_sequence(consume=True)
+            # El número ya se consumió en account_move_get y es el nombre del
+            # asiento: se reusa (port de 17.0 T13460).
+            vals['number'] = self.number
         self.write(vals)
         return True
 
@@ -1456,11 +1458,29 @@ class AccountPaymentOrder(models.Model):
 
         self.env['account.move.line'].with_context(**ctx).create(rec_list_ids)
         # We post the voucher.
-        move_recordset.action_post()
-        # We automatically reconcile the account move lines.
-        for move_lines in amls_to_reconcile:
-            if len(move_lines) >= 2:
-                move_lines.reconcile()
+        # Si falla contabilizar o conciliar, no dejar un asiento suelto: se
+        # deshace la conciliación y se borra el asiento antes de relanzar el
+        # error original (port de 17.0 T14992).
+        try:
+            move_recordset.action_post()
+            # We automatically reconcile the account move lines.
+            for move_lines in amls_to_reconcile:
+                if len(move_lines) >= 2:
+                    move_lines.reconcile()
+        except Exception:
+            try:
+                with self.env.cr.savepoint():
+                    move_recordset.line_ids.remove_move_reconcile()
+                    if move_recordset.state == 'posted':
+                        move_recordset.button_cancel()
+                    move_recordset.with_context(force_delete=True).unlink()
+            except Exception:
+                _logger.exception(
+                    "No se pudo deshacer el asiento %s de la orden de pago %s",
+                    move_recordset.ids,
+                    self.ids,
+                )
+            raise
 
         # Borramos las lineas que estan en 0
         for line in self.line_ids:
@@ -1485,7 +1505,9 @@ class AccountPaymentOrder(models.Model):
         :rtype: dict
         '''
         if not self.number:
-            self.number = self.get_next_sequence()
+            # Se consume la secuencia acá para que el asiento y la orden de
+            # pago lleven el mismo número (port de 17.0 T13460).
+            self.number = self.get_next_sequence(consume=True)
         if not self.reference:
             ref = self.number.replace('/', '')
         else:

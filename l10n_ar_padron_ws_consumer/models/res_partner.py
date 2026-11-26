@@ -563,22 +563,30 @@ class ResPartner(models.Model):
                     ]
                     ivas = [d for d in partner_values if d["T"] == "I"]
 
-                    partner_id = res_partner_obj.search(
-                        [
-                            ("vat", "=", vat),
-                            ('parent_id', '=', False),
-                        ],
-                        limit=1,
-                    )
-                    self._update_partner_perceptions(partner_id, perceptions)
-                    self._update_partner_retentions(partner_id, retentions)
-                    self._update_partner_coeficients(partner_id, coeficients)
-                    self._update_partner_ivas(partner_id, ivas)
-                    partner_id.write(
-                        {
-                            "last_padron_update": current_period,
-                        }
-                    )
+                    # Un savepoint por CUIT: si falla uno (p. ej. un error de
+                    # base), se descarta solo ese y la transacción sigue sana
+                    # para el resto (port de 17.0 T15233, solo el savepoint).
+                    with self.env.cr.savepoint():
+                        partner_id = res_partner_obj.search(
+                            [
+                                ("vat", "=", vat),
+                                ('parent_id', '=', False),
+                            ],
+                            limit=1,
+                        )
+                        self._update_partner_perceptions(
+                            partner_id, perceptions
+                        )
+                        self._update_partner_retentions(partner_id, retentions)
+                        self._update_partner_coeficients(
+                            partner_id, coeficients
+                        )
+                        self._update_partner_ivas(partner_id, ivas)
+                        partner_id.write(
+                            {
+                                "last_padron_update": current_period,
+                            }
+                        )
                     total_updates = perceptions + retentions + coeficients
                     new_values = {
                         value

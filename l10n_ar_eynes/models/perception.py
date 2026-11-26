@@ -172,19 +172,21 @@ class PerceptionTaxLine(models.Model):
                     continue
                 base_company = round(rec.base * currency_rate, 2)
                 rec.base_secondary_currency = base_company
-                # percent no se completa para percepciones manuales ni para
-                # las generadas por código python según posición fiscal
-                # (ver account_move.py _automatic_perception_calculation).
-                # En esos casos cae a derivar la alícuota de amount/base,
-                # como se hacía antes de [T15263].
-                aliquot = rec.percent or (
-                    round(abs(rec.amount / rec.base) * 100, 2)
-                    if rec.base
-                    else 0.0
-                )
-                if rec.base and base_company and aliquot:
+                if rec.percent:
+                    if rec.base and base_company:
+                        rec.amount_secondary_currency = round(
+                            base_company * rec.percent / 100, 2
+                        )
+                else:
+                    # percent no se completa para percepciones manuales (p. ej.
+                    # despachos de importación) ni para las generadas por
+                    # código python según posición fiscal (ver account_move.py
+                    # _automatic_perception_calculation). El importe en moneda
+                    # del comprobante es el dato de origen: derivar la alícuota
+                    # de amount/base y redondearla generaba diferencias de
+                    # miles de pesos (port de 17.0 T16945).
                     rec.amount_secondary_currency = round(
-                        base_company * aliquot / 100, 2
+                        rec.amount * currency_rate, 2
                     )
 
     def autocomplete_base_amount(self, amount_untaxed):

@@ -268,7 +268,6 @@
                                     />
                                     <field
                                         name="account_id"
-                                        groups="base.group_no_one"
                                         domain="[('account_type','=','asset_receivable')]"
                                         readonly="True"
                                         force_save="True"
@@ -372,7 +371,6 @@
                                     />
                                     <field
                                         name="account_id"
-                                        groups="base.group_no_one"
                                         domain="[('account_type','=','asset_receivable')]"
                                         readonly="1"
                                         force_save="True"
@@ -646,7 +644,9 @@
         <field name="context">{
             'default_type' : 'receipt',
             'default_disable_retentions': True}</field>
-        <field name="domain">[('journal_id.type', '=', 'receipt'), ('type','=','receipt')]</field>
+        <field
+            name="domain"
+        >[('journal_id.type', '=', 'receipt'), ('type','=','receipt'), ('other_payment', '=', False), ('employee_payment', '=', False)]</field>
         <field
             name="view_ids"
             eval="[(5, 0, 0),
@@ -932,7 +932,6 @@
                                     />
                                     <field
                                         name="account_id"
-                                        groups="base.group_no_one"
                                         domain="[('account_type','=','asset_receivable')]"
                                         readonly="True"
                                         force_save="True"
@@ -1039,7 +1038,6 @@
                                     />
                                     <field
                                         name="account_id"
-                                        groups="base.group_no_one"
                                         domain="[('account_type','=','asset_receivable')]"
                                         readonly="1"
                                         force_save="True"
@@ -1392,7 +1390,9 @@
         <field name="res_model">account.payment.order</field>
         <field name="context">{'default_type' : 'payment'}</field>
         <field name="view_mode">list,form</field>
-        <field name="domain">[('journal_id.type', '=', 'payment'), ('type','=','payment')]</field>
+        <field
+            name="domain"
+        >[('journal_id.type', '=', 'payment'), ('type','=','payment'), ('other_payment', '=', False), ('employee_payment', '=', False)]</field>
         <field
             name="view_ids"
             eval="[(5, 0, 0),

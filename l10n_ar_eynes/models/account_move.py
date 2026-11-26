@@ -1190,6 +1190,11 @@ class AccountMove(models.Model):
                 )._update_perception_move_line_amount()
                 return
             if self.partner_id:
+                # El padrón se carga en la entidad comercial (el CUIT), no en
+                # sus contactos: si la factura va a una dirección de
+                # facturación hija, leerlo de ella da la alícuota genérica
+                # (port de 17.0 T16909).
+                padron_partner = self.commercial_partner_id or self.partner_id
                 # Se agrupan las líneas de la factura sobre las cuales se aplican las percepciones
                 # que corresponden (según concepto --> cuenta contable / posición fiscal --> partner)
                 accounts = self.invoice_line_ids.mapped('account_id')
@@ -1203,7 +1208,7 @@ class AccountMove(models.Model):
                     for application in perceptions_applications:
                         line_perception_application_data = (
                             application.get_perception_data(
-                                self.partner_id, self.invoice_date
+                                padron_partner, self.invoice_date
                             )
                         )
                         applicable = application.check_applicable(
@@ -1276,7 +1281,7 @@ class AccountMove(models.Model):
                     perc_data = {}
                     application = self.env["perception.tax.application"]
                     perc_data = application.get_perception_data(
-                        self.partner_id, self.invoice_date, tax_id=perception
+                        padron_partner, self.invoice_date, tax_id=perception
                     )
                     if perc_data.get('excluded_percent', 0.0) == 1.0:
                         continue
@@ -1401,9 +1406,20 @@ class AccountMove(models.Model):
         """
         invoices = self.filtered(lambda move: move.is_invoice())
         for inv in invoices:
-            for perc_line in inv.perception_ids:
-                if not perc_line.date:
-                    perc_line.write({'date': inv.date})
+            # Siempre la fecha contable, no solo si estaba vacía: si se cambia
+            # la fecha del comprobante, la percepción la sigue (port de 17.0
+            # T16630).
+            perception_lines = inv.perception_ids.filtered(
+                lambda line: line.date != inv.date
+            )
+            if perception_lines:
+                perception_lines.write({'date': inv.date})
+
+    def write(self, vals):
+        res = super().write(vals)
+        if 'date' in vals:
+            self._set_perception_date()
+        return res
 
     def _get_perceptions_ctx(self):
         """

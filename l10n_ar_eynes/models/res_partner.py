@@ -477,7 +477,7 @@ class ResPartner(models.Model):
         partner_retentions = {}
         partner_vals = self.retention_ids.filtered(
             lambda line: line.period
-            and line.period < operation_date
+            and line.period <= operation_date
             or (
                 (line.ex_date_from and line.ex_date_from <= operation_date)
                 and (line.ex_date_to and line.ex_date_to >= operation_date)

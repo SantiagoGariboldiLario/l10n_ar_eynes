@@ -6,6 +6,7 @@
         <field name="arch" type="xml">
             <form string="Change Check State">
                 <group colspan="8" col="8">
+                    <field name="check_id" invisible="1" />
                     <field name="new_state" />
                     <field name="reason" />
                 </group>
@@ -28,5 +29,6 @@
         <field name="res_model">change.check.state.wizard</field>
         <field name="view_mode">form</field>
         <field name="target">new</field>
+        <field name="context">{'default_check_id': active_id}</field>
     </record>
 </odoo>
