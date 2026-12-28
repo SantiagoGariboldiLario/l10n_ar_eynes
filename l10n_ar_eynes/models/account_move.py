@@ -31,6 +31,8 @@ _logger = logging.getLogger(__name__)
 
 # Constant used to find FCE type:
 AFIP_FCE_CODE_START = 200
+# Tiempo minimo antes de dar por perdido un envio que ARCA no registra
+AFIP_PENDING_WAIT_MINUTES = 3
 
 
 class AccountMove(models.Model):
@@ -2543,28 +2545,65 @@ class AccountMove(models.Model):
             }
         )
 
-    def _discard_afip_send_pending(self):
+    def _is_afip_send_pending_recent(self):
+        """True if the unanswered request is too recent to trust a "not found".
+
+        ARCA could still be processing it, and asking for another CAE at that
+        moment could authorize the same invoice twice.
+        """
+        self.ensure_one()
+        attempt = self.env['ws.request.detail'].search(
+            [
+                ('invoice_id', '=', self.id),
+                ('voucher_number', '=', self.afip_pending_voucher_number),
+                ('result', '!=', 'E'),
+            ],
+            order='id desc',
+            limit=1,
+        )
+        sent_at = attempt.create_date or self.write_date
+        return sent_at > fields.Datetime.now() - datetime.timedelta(
+            minutes=AFIP_PENDING_WAIT_MINUTES
+        )
+
+    def _discard_afip_send_pending(self, reason):
         """Drop a pending send mark without resynchronizing against ARCA.
 
-        Used when the company disabled the automatic recovery: the reserved
-        voucher number may already belong to another invoice, so it is
-        discarded and a brand new CAE is requested instead.
+        Used when the company disabled the automatic recovery (the reserved
+        voucher number may already belong to another invoice) or when ARCA
+        answered that the voucher does not exist: the mark is discarded and a
+        brand new CAE is requested instead.
         """
         self.ensure_one()
         self.message_post(
             body=_(
-                "Se descarto la marca de envio pendiente a AFIP sin "
-                "resincronizar, porque la recuperacion automatica esta "
-                "deshabilitada en la compania. POS: %(pos_ar)s, "
+                "Se descarto la marca de envio pendiente a AFIP: "
+                "%(reason)s. POS: %(pos_ar)s, "
                 "Tipo de comprobante: %(voucher_type)s, "
                 "Numero de comprobante: %(voucher_number)s. "
                 "Se solicitara un CAE nuevo.",
+                reason=reason,
                 pos_ar=self.afip_pending_pos_ar,
                 voucher_type=self.afip_pending_voucher_type,
                 voucher_number=self.afip_pending_voucher_number,
             )
         )
         self._clear_afip_send_pending()
+
+    def _get_afip_voucher_other_invoice(self, cae):
+        """Another invoice already registered in Odoo with the given CAE."""
+        self.ensure_one()
+        if not cae:
+            return self.browse()
+        return self.sudo().search(
+            [
+                ('id', '!=', self.id),
+                ('company_id', '=', self.company_id.id),
+                ('move_type', 'in', self.get_sale_types(True)),
+                ('cae', '=', str(cae)),
+            ],
+            limit=1,
+        )
 
     def _get_pending_afip_invoice_name(self):
         self.ensure_one()
@@ -2621,6 +2660,18 @@ class AccountMove(models.Model):
             self.afip_pending_voucher_type,
             self.afip_pending_voucher_number,
         )
+
+        other_invoice = self._get_afip_voucher_other_invoice(
+            voucher_info.get('CodAutorizacion')
+        )
+        if other_invoice:
+            self._discard_afip_send_pending(
+                _(
+                    "el numero reservado lo uso la factura %(invoice)s",
+                    invoice=other_invoice.display_name,
+                )
+            )
+            return False
 
         amount_total = float(voucher_info.get('ImpTotal') or 0.0)
         if not self.currency_id.is_zero(amount_total - self.amount_total):

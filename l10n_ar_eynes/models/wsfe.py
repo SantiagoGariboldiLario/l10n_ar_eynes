@@ -14,10 +14,17 @@ from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 
 from ..wsfetools.wsfe_helper import WSFEParser
+from .account_move import AFIP_PENDING_WAIT_MINUTES
 
 _logger = logging.getLogger(__name__)
 
 SEPARATOR = ";"
+# FECompConsultar: "No existen datos en nuestros registros"
+AFIP_VOUCHER_NOT_FOUND_CODE = '602'
+
+
+class AfipVoucherNotFound(UserError):
+    """ARCA respondio que el comprobante consultado no existe."""
 
 
 class WsfeConfig(models.Model):
@@ -405,7 +412,13 @@ class WsfeConfig(models.Model):
         ws = self.ws_auth()
         ws.CompConsultar(voucher_type, pos, number)
         helper = WSFEParser()
-        helper.parse_errors_raise(ws, _("get voucher info"))
+        try:
+            helper.parse_errors_raise(ws, _("get voucher info"))
+        except UserError as error:
+            codes = [str(err).split(':')[0].strip() for err in ws.Errores or []]
+            if codes == [AFIP_VOUCHER_NOT_FOUND_CODE]:
+                raise AfipVoucherNotFound(*error.args) from error
+            raise
         ws.AnalizarXml('XmlResponse')
         res = {
             'DocTipo': ws.ObtenerTagXml('DocTipo'),
@@ -553,7 +566,12 @@ class WsfeConfig(models.Model):
                 invoice.afip_pending_voucher_type,
                 invoice.afip_pending_voucher_number,
             )
-            invoice._discard_afip_send_pending()
+            invoice._discard_afip_send_pending(
+                _(
+                    "la recuperacion automatica esta deshabilitada en la "
+                    "compania"
+                )
+            )
             return False
         try:
             if invoice._recover_pending_afip_send(request_id=request_id):
@@ -563,6 +581,23 @@ class WsfeConfig(models.Model):
                 )
                 return True
         except Exception as error:
+            if isinstance(error, AfipVoucherNotFound):
+                # El envio nunca llego a ARCA: el numero reservado no existe.
+                # Se descarta la marca y se pide un CAE nuevo, salvo que el
+                # intento sea reciente (ARCA podria estar procesandolo).
+                if not invoice._is_afip_send_pending_recent():
+                    invoice._discard_afip_send_pending(
+                        _("ARCA informo que el comprobante no existe")
+                    )
+                    return False
+                error = UserError(
+                    _(
+                        "ARCA todavia no registra el comprobante enviado "
+                        "recien. Espere %(minutes)s minutos y vuelva a "
+                        "validar la factura.",
+                        minutes=AFIP_PENDING_WAIT_MINUTES,
+                    )
+                )
             self.env['ws.request.detail'].create(
                 {
                     'invoice_id': invoice.id,
@@ -575,7 +610,7 @@ class WsfeConfig(models.Model):
                 }
             )
             self.env.cr.commit()  # pylint: disable=invalid-commit
-            raise
+            raise error
         return False
 
     def send_invoice_to_afip(self, invoice, request_id):
