@@ -210,7 +210,16 @@
                                 <field name="name" />
                                 <field name="account_id" />
                                 <field name="journal_id" domain="[('type', 'in', ['bank', 'cash'])]" />
-                                <field name="amount" />
+                                <field name="currency_id" column_invisible="1" />
+                                <field name="amount" sum="Total" />
+                                <field
+                                        name="amount_currency"
+                                        sum="Total Allocation CCY"
+                                        widget="monetary"
+                                        options="{'currency_field': 'currency_id'}"
+                                        column_invisible="not parent.is_multi_currency"
+                                        groups="base.group_multi_currency"
+                                    />
                                 <field
                                         name="account_analytic_id"
                                         groups="analytic.group_analytic_accounting"

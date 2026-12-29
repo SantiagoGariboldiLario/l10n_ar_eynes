@@ -61,7 +61,11 @@ class AccountMoveLine(models.Model):
         # pylint: disable=missing-return
         super()._compute_currency_rate()
         for line in self:
-            if not line.is_same_currency:
+            # Solo facturas: en un asiento invoice_currency_rate vale 1.0 (moneda
+            # de la compañía) y dejaría las líneas en otra moneda 1 a 1.
+            if not line.is_same_currency and line.move_id.is_invoice(
+                include_receipts=True
+            ):
                 new_rate = (
                     line.move_id.invoice_currency_rate or line.currency_rate
                 )

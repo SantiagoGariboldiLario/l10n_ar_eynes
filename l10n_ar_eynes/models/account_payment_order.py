@@ -339,7 +339,7 @@ class AccountPaymentOrder(models.Model):
     @api.model
     def get_views(self, views, options=None):
         res = super().get_views(views, options)
-        if options.get('action_id') in [
+        if (options or {}).get('action_id') in [
             self.env.ref(
                 'l10n_ar_eynes.account_customer_payment_order_action'
             ).id,
@@ -1205,11 +1205,20 @@ class AccountPaymentOrder(models.Model):
                 line.onchange_amount()
             for line in self.income_line_ids + self.debt_line_ids:
                 line.onchange_amount()
+            for line in self.concept_line_ids:
+                line.onchange_amount()
         else:
             for line in self.payment_mode_line_ids:
                 line.onchange_amount_currency()
             for line in self.income_line_ids + self.debt_line_ids:
                 line.onchange_amount_currency()
+            for line in self.concept_line_ids:
+                # Sin importe en moneda (líneas anteriores al campo) manda el
+                # importe en pesos: si no, quedaría en cero.
+                if line.amount_currency:
+                    line.onchange_amount_currency()
+                else:
+                    line.onchange_amount()
 
     @api.onchange(
         'income_line_ids', 'debt_line_ids', 'disable_retentions', 'date'
@@ -1449,6 +1458,11 @@ class AccountPaymentOrder(models.Model):
             else:
                 line_total += amount
                 move_line_val['debit'] = amount
+            if self.is_multi_currency:
+                sign = -1 if move_line_val['credit'] else 1
+                move_line_val['amount_currency'] = sign * abs(
+                    line._get_amount_currency()
+                )
             rec_list_ids.append(move_line_val)
 
         # Create the writeoff line if needed
@@ -2896,10 +2910,42 @@ class AccountPaymentOrderConceptLine(models.Model):
         string='Amount',
         digits='Account',
     )
+    amount_currency = fields.Float(
+        string='Amount in Partner Currency',
+        digits=(16, 2),
+        help='Payment amount in the partner currency',
+    )
+    currency_id = fields.Many2one(related='payment_order_id.currency_id')
     account_analytic_id = fields.Many2one(
         comodel_name='account.analytic.account',
         string='Analytic Account',
     )
+
+    def _get_amount_currency(self):
+        """Importe en la moneda del comprobante. Si la línea se creó solo con el
+        importe en pesos (p. ej. desde otro módulo) se convierte con la
+        cotización del comprobante."""
+        self.ensure_one()
+        order = self.payment_order_id
+        if not order.is_multi_currency:
+            return self.amount
+        return self.amount_currency or order.currency_id.round(
+            self.amount / order.payment_rate
+        )
+
+    @api.onchange('amount')
+    def onchange_amount(self):
+        order = self.payment_order_id
+        if order.is_multi_currency and order.payment_rate:
+            self.amount_currency = self.amount / order.payment_rate
+        else:
+            self.amount_currency = self.amount
+
+    @api.onchange('amount_currency')
+    def onchange_amount_currency(self):
+        order = self.payment_order_id
+        if order.is_multi_currency:
+            self.amount = self.amount_currency * order.payment_rate
 
     @api.onchange('journal_id')
     def change_journal_id(self):

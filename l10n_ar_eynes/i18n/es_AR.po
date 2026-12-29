@@ -1828,6 +1828,7 @@ msgstr "Importe total"
 
 #. module: l10n_ar_eynes
 #: model:ir.model.fields,field_description:l10n_ar_eynes.field_account_payment_mode_line__amount_currency
+#: model:ir.model.fields,field_description:l10n_ar_eynes.field_account_payment_order_concept_line__amount_currency
 msgid "Amount in Partner Currency"
 msgstr "Importe en moneda extranjera"
 
